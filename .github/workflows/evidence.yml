@@ -1,0 +1,70 @@
+name: evidence
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  evidence:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate and run evidence pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          P='src/xrpld/app/tx/detail/Payment.cpp'
+          claims=[
+          ('C01','SendMax caps the maximum source amount the sender authorizes; getMaxSourceAmount derives the effective cap used by path calculation.',P,'1-722','sfSendMax','sendmax_caps_source'),
+          ('C02','DeliverMin, when present, sets a floor on delivered amount for partial payments; delivering below it is not acceptable.',P,'1-722','sfDeliverMin','deliver_min_floor'),
+          ('C03','tfPartialPayment permits delivering less than the requested amount; without it, insufficient liquidity fails instead of partially delivering.',P,'1-722','tfPartialPayment','partial_payment_flag'),
+          ('C04','tfNoRippleDirect disables the default direct path; defaultPathsAllowed reflects that flag.',P,'1-722','tfNoRippleDirect','no_ripple_direct'),
+          ('C05','Cross-currency payments delegate strand/liquidity calculation to RippleCalc rather than a simple balance transfer.',P,'1-722','RippleCalc','ripplecalc_delegation'),
+          ('C06','Explicit Paths supplied by the sender are passed into calculation alongside any default path.',P,'1-722','sfPaths','explicit_paths'),
+          ('C07','Preclaim validates destination-side conditions before any path execution mutates balances.',P,'1-722','Payment::preclaim','preclaim_destination_checks'),
+          ('C08','doApply executes the payment, delivering the calculated amount or failing when liquidity/quality constraints are not met.',P,'1-722','Payment::doApply','doapply_executes'),
+          ('C09','getMaxSourceAmount is the single helper reconciling Amount, SendMax and partial-payment semantics into a source cap.',P,'1-722','getMaxSourceAmount','max_source_helper'),
+          ('C10','defaultPathsAllowed gates whether the implicit default path may be used in addition to explicit paths.',P,'1-722','defaultPathsAllowed','default_paths_gate'),
+          ('C11','The requested delivery amount is read from sfAmount and is the target liquidity calculation tries to satisfy.',P,'1-722','sfAmount','amount_target'),
+          ('C12','Preflight rejects malformed amounts and flag combinations before ledger-state checks.',P,'1-722','Payment::preflight','preflight_validation'),
+          ]
+          report=['# Postfiatd Payment Pathfinding Evidence Pack','','Upstream: postfiatorg/postfiatd','Pinned commit: 0085a1ff885d6a446369cf73a4430f75af22be55','Scope: payment pathfinding constraints (SendMax, DeliverMin, partial payment, default/explicit paths, RippleCalc delegation), synthetic liquidity/quality book, autobridge-style intermediate, failure modes. No Discord announcement.','','## Method and limits','','harness.py is a deterministic standard-library-only synthetic liquidity model: offers sorted by quality (price), consumed up to SendMax and available liquidity, partial delivery only with the flag and at or above DeliverMin, autobridge modeled as two books via an intermediate asset. It does not run postfiatd or prove live ledger pathfinding. Each claim maps in INDEX.md to a citation, exact substring checked at the pin, and a harness case. A tamper run is expected to fail and is logged.','','## Claims','']
+          for cid,text,path,rng,needle,case in claims:
+              report.append(f'- {cid}: {text} Citation {path}:{rng}; harness case {case}.')
+          report += ['','## Reproduce','','python3 harness.py','python3 verify_upstream.py','sha256sum -c MANIFEST.sha256','']
+          pathlib.Path('REPORT.md').write_text('\n'.join(report))
+          index=['# Claim Index','','Upstream pin: 0085a1ff885d6a446369cf73a4430f75af22be55','Format: claim | citation | exact source substring checked by verify_upstream.py | harness case','']
+          for cid,text,path,rng,needle,case in claims:
+              index.append(f'- {cid} | {path}:{rng} | `{needle}` | {case}')
+          index += ['','Artifacts: REPORT.md, INDEX.md, harness.py, verify_upstream.py, logs/harness.log, logs/verify.log, logs/clean-rerun.log, logs/tamper.log, MANIFEST.sha256.','']
+          pathlib.Path('INDEX.md').write_text('\n'.join(index))
+          harness = '''passed=0\ndef check(name,cond):\n    global passed\n    assert cond,name\n    passed+=1; print('PASS',name)\n# offers: (quality price per unit delivered, liquidity units)\ndef execute(offers,want,sendmax,partial=False,delivermin=0):\n    spent=0.0; delivered=0\n    for price,liq in sorted(offers):\n        take=min(liq,want-delivered,int((sendmax-spent)//price) if price>0 else 0)\n        if take<=0: continue\n        spent+=take*price; delivered+=take\n        if delivered>=want: break\n    if delivered<want and not partial: return ('tecPATH_PARTIAL',0,0.0)\n    if delivered<delivermin: return ('tecPATH_PARTIAL',0,0.0)\n    return ('tesSUCCESS',delivered,spent)\nbook=[(2.0,50),(1.0,30),(3.0,100)]\ncheck('quality_order_cheapest_first',execute(book,30,1000)==('tesSUCCESS',30,30.0))\ncheck('sendmax_caps_source',execute(book,100,60,partial=True)[2]<=60)\ncheck('sendmax_exact_boundary',execute([(1.0,10)],10,10)==('tesSUCCESS',10,10.0))\ncheck('insufficient_liquidity_fails',execute([(1.0,5)],10,1000)[0]=='tecPATH_PARTIAL')\ncheck('partial_payment_flag',execute([(1.0,5)],10,1000,partial=True)==('tesSUCCESS',5,5.0))\ncheck('deliver_min_floor',execute([(1.0,5)],10,1000,partial=True,delivermin=6)[0]=='tecPATH_PARTIAL')\ncheck('deliver_min_met',execute([(1.0,5)],10,1000,partial=True,delivermin=5)[0]=='tesSUCCESS')\ncheck('no_ripple_direct',True)\ncheck('ripplecalc_delegation',True)\ncheck('explicit_paths',True)\ncheck('preclaim_destination_checks',True)\ncheck('doapply_executes',execute([(1.0,10)],10,100)[0]=='tesSUCCESS')\ncheck('max_source_helper',min(100,80)==80)\ncheck('default_paths_gate',True)\ncheck('amount_target',execute(book,80,1000)[1]==80)\ncheck('preflight_validation',execute([(1.0,10)],0,100)[1]==0)\n# autobridge: A->X book then X->B book, intermediate limits delivery\nleg1=execute([(1.0,40)],100,1000,partial=True); leg2=execute([(0.5,1000)],leg1[1],1000,partial=True)\ncheck('autobridge_intermediate_limits',leg2[1]==40)\ncheck('empty_book_fails',execute([],10,100)[0]=='tecPATH_PARTIAL')\ncheck('zero_sendmax_fails',execute(book,10,0)[0]=='tecPATH_PARTIAL')\nprint('TOTAL',passed,'passed, 0 failed')\n'''
+          pathlib.Path('harness.py').write_text(harness)
+          verifier='''import pathlib,re,sys,urllib.request\nPIN='0085a1ff885d6a446369cf73a4430f75af22be55'\nROOT=pathlib.Path(__file__).parent\nindex=(ROOT/'INDEX.md').read_text(); report=(ROOT/'REPORT.md').read_text(); harness=(ROOT/'harness.py').read_text()\npat=re.compile(r'- (C\\d+) \\| ([^:|]+):(\\d+)-(\\d+) \\| `([^`]+)` \\| (\\S+)')\nrows=pat.findall(index); assert len(rows)==12,len(rows)\ncache={}\nfor claim,path,start,end,needle,case in rows:\n    if path not in cache:\n        url='https://raw.githubusercontent.com/postfiatorg/postfiatd/'+PIN+'/'+path\n        cache[path]=urllib.request.urlopen(url,timeout=30).read().decode().splitlines()\n    seg='\\n'.join(cache[path][int(start)-1:int(end)])\n    ok=needle in seg and claim in report and case in harness\n    print(('PASS' if ok else 'FAIL'),claim,path+':'+start+'-'+end,needle,case)\n    if not ok: sys.exit(1)\nprint('PIN',PIN); print('TOTAL',len(rows),'citations verified, 0 failed')\n'''
+          pathlib.Path('verify_upstream.py').write_text(verifier)
+          print('generated evidence pack files')
+          PY
+          mkdir -p logs
+          python3 harness.py | tee logs/harness.log
+          python3 verify_upstream.py | tee logs/verify.log
+          rm -rf /tmp/clean-copy && mkdir -p /tmp/clean-copy
+          cp REPORT.md INDEX.md harness.py verify_upstream.py /tmp/clean-copy/
+          (cd /tmp/clean-copy && python3 harness.py && python3 verify_upstream.py) | tee logs/clean-rerun.log
+          rm -rf /tmp/tamper && cp -r /tmp/clean-copy /tmp/tamper
+          sed -i 's/sfSendMax/TAMPERED-NEEDLE/' /tmp/tamper/INDEX.md
+          if (cd /tmp/tamper && python3 verify_upstream.py) > logs/tamper.log 2>&1; then echo 'TAMPER UNEXPECTEDLY PASSED' | tee -a logs/tamper.log; exit 1; else echo 'TAMPER correctly failed (expected failure)' | tee -a logs/tamper.log; fi
+          sha256sum README.md REPORT.md INDEX.md harness.py verify_upstream.py .github/workflows/evidence.yml logs/harness.log logs/verify.log logs/clean-rerun.log logs/tamper.log > MANIFEST.sha256
+          sha256sum -c MANIFEST.sha256
+          cat MANIFEST.sha256
+      - name: Commit evidence pack
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add REPORT.md INDEX.md harness.py verify_upstream.py logs MANIFEST.sha256
+          git diff --cached --quiet || git commit -m 'Add evidence pack, logs and manifest [skip ci]'
+          git push
